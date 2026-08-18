@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Nexa Orb — agente de voz (ElevenLabs)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: #0a0a0a; color: #f5f5f5;
+    font-family: 'Satoshi', ui-sans-serif, system-ui, 'Segoe UI', sans-serif; }
+  .stage { min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 30px; background: radial-gradient(circle at 50% 40%, #10201b 0%, #0a0a0a 60%); }
+  .orb { position: relative; width: 300px; height: 300px; display: grid; place-items: center; }
+  .orb-glow { position: absolute; inset: -18%; border-radius: 50%;
+    background: radial-gradient(circle, rgba(5,196,153,0.55) 0%, transparent 62%);
+    filter: blur(28px); opacity: 0.35; transition: opacity 0.1s linear; }
+  .orb-ball { position: relative; width: 100%; height: 100%; border-radius: 50%; overflow: hidden;
+    box-shadow: 0 10px 40px rgba(0,0,0,0.4); transition: transform 0.08s linear; }
+  .orb-flow { position: absolute; inset: 0; border-radius: 50%; overflow: hidden; mix-blend-mode: overlay; z-index: 1; }
+  .orb-shade { position: absolute; inset: 0; z-index: 2; border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle at 34% 28%, rgba(255,255,255,0.4) 0%, rgba(255,255,255,0) 42%),
+                radial-gradient(circle at 50% 50%, transparent 52%, rgba(0,0,0,0.5) 100%); }
+  .state { display: flex; align-items: center; gap: 8px; font-size: 14px; color: #a3a3a3; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #525252; transition: all .15s; }
+  .dot.on { background: #a1ff75; box-shadow: 0 0 10px #a1ff75; }
+  .talk { padding: 14px 28px; border-radius: 12px; border: 1px solid #006d5a; background: #006d5a;
+    color: #fff; font: inherit; font-weight: 600; font-size: 15px; cursor: pointer; }
+  .talk.on { background: transparent; color: #a1ff75; border-color: #a1ff75; }
+  .hint { font-size: 13px; color: #737373; max-width: 420px; text-align: center; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="orb" id="orb">
+      <div class="orb-glow" id="glow"></div>
+      <div class="orb-ball" id="ball"><div class="orb-flow" id="flow"></div><div class="orb-shade"></div></div>
+    </div>
+    <div class="state"><span class="dot" id="dot"></span><span id="stateLabel">Idle</span></div>
+    <button class="talk" id="talk">🎤 Falar com a Nexa</button>
+    <div class="hint" id="hint">Clique, permita o microfone e converse. O orb ouve enquanto você fala e reage quando o agente responde.</div>
+  </div>
+
+<!-- 1) shader vanilla (define window.mountMeshGradient) -->
+<script>
+(function(){
+  const MAX=10;
+  const VERT=`#version 300 es
+  precision mediump float; in vec2 a_position; out vec2 v_objectUV;
+  uniform vec2 u_resolution; uniform float u_scale,u_rotation,u_offsetX,u_offsetY;
+  vec2 rot(vec2 uv,float th){return mat2(cos(th),sin(th),-sin(th),cos(th))*uv;}
+  void main(){ gl_Position=vec4(a_position,0.,1.); vec2 uv=a_position*0.5;
+    float a=u_resolution.x/max(u_resolution.y,1.); if(a>1.)uv.x*=a; else uv.y/=a;
+    uv=rot(uv,u_rotation); uv/=max(u_scale,1e-4); uv-=vec2(u_offsetX,u_offsetY); v_objectUV=uv; }`;
+  const FRAG=`#version 300 es
+  precision mediump float; uniform float u_time; uniform vec4 u_colors[${MAX}]; uniform float u_colorsCount;
+  uniform float u_distortion,u_swirl,u_grainMixer,u_grainOverlay; in vec2 v_objectUV; out vec4 fragColor;
+  vec2 rot(vec2 uv,float th){return mat2(cos(th),sin(th),-sin(th),cos(th))*uv;}
+  float h21(vec2 p){p=fract(p*vec2(0.3183099,0.3678794))+0.1;p+=dot(p,p+19.19);return fract(p.x*p.y);}
+  float vn(vec2 st){vec2 i=floor(st),f=fract(st);float a=h21(i),b=h21(i+vec2(1,0)),c=h21(i+vec2(0,1)),d=h21(i+vec2(1,1));
+    vec2 u=f*f*(3.-2.*f);return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);}
+  vec2 gp(int i,float t){float a=float(i)*.37,b=.6+fract(float(i)/3.)*.9,c=.8+fract(float(i+1)/4.);
+    return .5+.5*vec2(sin(t*b+a),cos(t*c+a*1.5));}
+  void main(){ vec2 uv=v_objectUV; uv+=.5; vec2 g=uv*1000.; float mg=.4*u_grainMixer*(vn(g)-.5);
+    float t=.5*(u_time+41.5); float r=smoothstep(0.,1.,length(uv-.5)); float ce=1.-r;
+    for(float i=1.;i<=2.;i++){ uv.x+=u_distortion*ce/i*sin(t+i*.4*smoothstep(0.,1.,uv.y))*cos(.2*t+i*2.4*smoothstep(0.,1.,uv.y));
+      uv.y+=u_distortion*ce/i*cos(t+i*2.*smoothstep(0.,1.,uv.x)); }
+    vec2 uR=uv-.5; uR=rot(uR,-3.*u_swirl*r); uR+=.5; vec3 col=vec3(0.); float tw=0.;
+    for(int i=0;i<${MAX};i++){ if(i>=int(u_colorsCount))break; vec2 pos=gp(i,t)+mg; float d=pow(length(uR-pos),3.5); float w=1./(d+1e-3);
+      col+=u_colors[i].rgb*u_colors[i].a*w; tw+=w; } col/=max(1e-4,tw);
+    float go=vn(rot(g,1.)+vec2(3.)); go=mix(go,vn(rot(g,2.)+vec2(-1.)),.5); go=pow(go,1.3);
+    float gv=go*2.-1.; float gs=pow(u_grainOverlay*abs(gv),.8); col=mix(col,vec3(step(0.,gv)),.35*gs);
+    fragColor=vec4(col,1.); }`;
+  function hex(c){let h=c.replace('#','').trim(); if(h.length===3)h=h.split('').map(x=>x+x).join('');
+    return [parseInt(h.slice(0,2),16)/255||0,parseInt(h.slice(2,4),16)/255||0,parseInt(h.slice(4,6),16)/255||0,h.length>=8?parseInt(h.slice(6,8),16)/255:1];}
+  function sh(gl,t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
+    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o;}
+  window.mountMeshGradient=function(el,opts){ const o=Object.assign({colors:['#002F28','#006D5A','#05C499','#A1FF75'],
+    distortion:1,swirl:0.6,grainMixer:0.2,grainOverlay:0.3,speed:0.4,scale:1.3},opts||{});
+    if(getComputedStyle(el).position==='static')el.style.position='relative';
+    const cv=document.createElement('canvas'); cv.style.cssText='position:absolute;inset:0;width:100%;height:100%;display:block;z-index:0;'; el.prepend(cv);
+    const gl=cv.getContext('webgl2',{premultipliedAlpha:true,antialias:true});
+    const p=gl.createProgram(); gl.attachShader(p,sh(gl,gl.VERTEX_SHADER,VERT)); gl.attachShader(p,sh(gl,gl.FRAGMENT_SHADER,FRAG)); gl.linkProgram(p); gl.useProgram(p);
+    const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+    const l=gl.getAttribLocation(p,'a_position'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);
+    const U=n=>gl.getUniformLocation(p,n);
+    const rs=()=>{const d=Math.min(devicePixelRatio||1,1.5),w=Math.max(1,cv.clientWidth*d|0),h=Math.max(1,cv.clientHeight*d|0);
+      if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;} gl.viewport(0,0,w,h);};
+    new ResizeObserver(rs).observe(cv); rs();
+    const fl=new Float32Array(MAX*4); o.colors.slice(0,MAX).forEach((c,i)=>fl.set(hex(c),i*4));
+    let last=performance.now(),ts=0; const speedRef=()=>o.speed;
+    (function loop(now){const dt=(now-last)/1000;last=now;ts+=dt*speedRef();rs();
+      gl.uniform1f(U('u_time'),ts);gl.uniform2f(U('u_resolution'),cv.width,cv.height);
+      gl.uniform1f(U('u_scale'),o.scale);gl.uniform1f(U('u_rotation'),0);gl.uniform1f(U('u_offsetX'),0);gl.uniform1f(U('u_offsetY'),0);
+      gl.uniform1f(U('u_distortion'),o.distortion);gl.uniform1f(U('u_swirl'),o.swirl);
+      gl.uniform1f(U('u_grainMixer'),o.grainMixer);gl.uniform1f(U('u_grainOverlay'),o.grainOverlay);
+      gl.uniform4fv(U('u_colors'),fl);gl.uniform1f(U('u_colorsCount'),Math.min(o.colors.length,MAX));
+      gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);requestAnimationFrame(loop);})(last);
+    return o; // devolve o objeto de opções (dá pra mudar .speed ao vivo)
+  };
+})();
+</script>
+
+<!-- 2) ElevenLabs Conversational AI -> dirige o orb -->
+<script type="module">
+  import { Conversation } from 'https://esm.sh/@elevenlabs/client';
+
+  const AGENT_ID = 'agent_7301m07xn1r1ej59qfw8bvvdgnwp';
+  const ball = document.getElementById('ball');
+  const glow = document.getElementById('glow');
+  const dot = document.getElementById('dot');
+  const stateLabel = document.getElementById('stateLabel');
+  const talk = document.getElementById('talk');
+  const hint = document.getElementById('hint');
+
+  const shaderOpts = window.mountMeshGradient(ball); // base (verde Boreal)
+  // camada "fumaça densa" por cima (aproxima o efeito do app; blend overlay via CSS)
+  const flowOpts = window.mountMeshGradient(document.getElementById('flow'), {
+    colors: ['#5CE6C0', '#A1FF75', '#ffffff'], distortion: 1, swirl: 0.85,
+    grainMixer: 0, grainOverlay: 0.2, speed: 0.55, scale: 1.3,
+  });
+  let conv = null, mode = 'idle', level = 0;
+
+  function animate(){
+    let target = 0;
+    if (conv) {
+      try { target = mode === 'speaking' ? conv.getOutputVolume() : conv.getInputVolume(); } catch {}
+    }
+    // envelope: ATAQUE rápido, RELEASE lento — dá o "pop" a cada sílaba (estilo ElevenLabs)
+    const k = target > level ? 0.6 : 0.10;
+    level += (target - level) * k;
+    const L = Math.min(1, level * 1.4); // ganho
+
+    // pulso: escala + glow reagem forte
+    ball.style.transform = `scale(${1 + L * 0.3})`;
+    glow.style.opacity = 0.25 + L * 0.9;
+    glow.style.filter = `blur(${28 + L * 22}px)`;
+
+    // a própria voz mexe no fluido do orb (velocidade + deformação)
+    const base = mode === 'idle' ? 0.4 : mode === 'listening' ? 0.6 : 0.8;
+    shaderOpts.speed = base + L * 1.6;
+    shaderOpts.distortion = 1 + L * 0.6;
+    flowOpts.speed = 0.55 + L * 1.8;   // a fumaça também pulsa com a voz
+    flowOpts.distortion = 1 + L * 0.5;
+
+    dot.classList.toggle('on', mode !== 'idle');
+    stateLabel.textContent = mode === 'speaking' ? 'Falando' : mode === 'listening' ? 'Ouvindo…' : 'Idle';
+    requestAnimationFrame(animate);
+  }
+  animate();
+
+  talk.addEventListener('click', async () => {
+    if (conv) { await conv.endSession(); conv = null; mode = 'idle'; talk.textContent = '🎤 Falar com a Nexa'; talk.classList.remove('on'); return; }
+    try {
+      talk.textContent = 'Conectando…';
+      conv = await Conversation.startSession({
+        agentId: AGENT_ID,
+        onModeChange: ({ mode: m }) => { mode = m; },
+        onStatusChange: ({ status }) => {
+          if (status === 'connected') { talk.textContent = '● Encerrar'; talk.classList.add('on'); hint.textContent = 'Conectado — pode falar.'; }
+          if (status === 'disconnected') { mode = 'idle'; talk.textContent = '🎤 Falar com a Nexa'; talk.classList.remove('on'); }
+        },
+        onError: (e) => { hint.textContent = 'Erro: ' + (e?.message || e); talk.textContent = '🎤 Falar com a Nexa'; conv = null; },
+      });
+    } catch (e) {
+      hint.textContent = 'Não consegui iniciar (agente precisa ser público, ou permita o microfone). ' + (e?.message || e);
+      talk.textContent = '🎤 Falar com a Nexa'; conv = null;
+    }
+  });
+</script>
+</body>
+</html>
